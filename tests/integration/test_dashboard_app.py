@@ -199,3 +199,26 @@ def test_sign_out_from_a_sub_page_returns_to_landing():
     _go(at, "Insights")
     _click(at, "Sign out")
     assert "Get started" in [b.label for b in at.button]
+
+
+def test_study_mode_timer_end_early_and_checkin():
+    at = _signed_up()
+    _go(at, "Study Mode")
+    at.select_slider[0].set_value(45).run()
+    _click(at, "Start my session")
+    labels = [b.label for b in at.button]
+    assert {"Pause", "+5 min", "End early"} <= set(labels)
+    _click(at, "Pause")
+    _click(at, "Resume")
+    _click(at, "End early")
+    assert any("under 5 minutes" in c.value for c in at.caption)  # quitting at once teaches nothing
+    _click(at, "Fine")
+    assert any("Logged that you feel fine" in s.value for s in at.success)
+    assert "Start my session" in [b.label for b in at.button]
+
+
+def test_checkin_has_no_preselected_feeling():
+    at = _signed_up()
+    radio = at.radio(key="home_feeling")
+    assert radio.value is None
+    assert next(b for b in at.button if b.label == "Log check-in").disabled

@@ -393,11 +393,13 @@ for key, value in {
     "replan_result": "",
     "notice": "",
     "just_onboarded": False,
+    "ending_session": False,  # Study Mode: "End early" pressed, show the check-in
 }.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
 TASK_TYPES = list(TaskType)
+SESSION_LENGTHS = [15, 25, 30, 45, 60, 90]
 
 
 def go_to(view: str) -> None:
@@ -1202,9 +1204,9 @@ def page_home():
         st.markdown('<div class="section" style="margin-top:24px">How are you feeling?</div>',
                     unsafe_allow_html=True)
         with st.container(key="pills"):
-            feeling = st.radio("How are you feeling?", list(FEELINGS), horizontal=True,
+            feeling = st.radio("How are you feeling?", list(FEELINGS), horizontal=True, index=None,
                                label_visibility="collapsed", key="home_feeling")
-        if st.button("Log check-in", type="primary"):
+        if st.button("Log check-in", type="primary", disabled=feeling is None):
             backend.checkin(feeling)
             st.rerun()
         if backend.last_feeling:
@@ -1221,13 +1223,17 @@ def page_home():
           <div class="task">{plan["task_label"].capitalize()}</div>
           <div class="why">I'd go with {plan["task_label"]} {plan["why"]}.</div>
         </div>""", unsafe_allow_html=True)
-        if plan["cold_start"]:
-            st.caption("I'm still learning your patterns, so early suggestions lean on default rules.")
+        st.caption(plan["learning"])
         st.write("")
-        if st.button("Start this task", type="primary"):
-            backend.start_task(plan["task_type"])
-            st.session_state.notice = f"{plan['task_label'].capitalize()} started. It's waiting in Study Mode."
-            st.rerun()
+        go, length = st.columns([1, 1], vertical_alignment="bottom")
+        with length:
+            minutes = st.selectbox("Length", SESSION_LENGTHS, index=SESSION_LENGTHS.index(25),
+                                   format_func=lambda x: f"{x} min", key="home_minutes")
+        with go:
+            start = st.button("Start this task", type="primary", width="stretch")
+        if start:
+            backend.start_task(plan["task_type"], minutes=minutes)
+            st.switch_page(PAGES["study"])
         if st.session_state.notice:
             st.success(st.session_state.notice)
     with right:
@@ -1496,24 +1502,106 @@ def page_insights():
 # STUDY MODE
 # ==========================================================
 
+def countdown_html(t: dict) -> str:
+    """The Study Mode card with a browser-side countdown (no page reload every second)."""
+    label = TaskType(t["task_type"]).label.capitalize()
+    return f"""
+    <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@125,800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+    <style>
+      body {{ margin:0; font-family:'Archivo',system-ui,sans-serif; }}
+      .card {{ background:{SIGNAL}; border-radius:22px; padding:36px 44px; color:#fff; }}
+      .k {{ color:rgba(255,255,255,.75); }}
+      .task {{ font-weight:800; font-stretch:125%; font-size:clamp(32px,5vw,56px); line-height:1.05; margin:4px 0 18px; }}
+      #t {{ font-family:'JetBrains Mono',ui-monospace,monospace; font-size:clamp(56px,9vw,104px); line-height:1; }}
+      #s {{ color:rgba(255,255,255,.75); margin-top:8px; }}
+    </style>
+    <div class="card"><div class="k">You're studying</div><div class="task">{label}</div>
+    <div id="t"></div><div id="s"></div></div>
+    <script>
+      const total = {t["minutes"] * 60}, paused = {str(t["paused"]).lower()};
+      const end = Date.now() + {t["remaining_s"]} * 1000;
+      const el = document.getElementById("t"), sub = document.getElementById("s");
+      function fmt(x) {{ const m = Math.floor(x / 60), s = x % 60; return m + ":" + String(s).padStart(2, "0"); }}
+      function tick() {{
+        const left = paused ? {t["remaining_s"]} : Math.max(0, Math.round((end - Date.now()) / 1000));
+        el.textContent = fmt(left);
+        sub.textContent = paused ? "Paused" : left > 0 ? "of " + fmt(total) : "Time's up";
+      }}
+      tick(); if (!paused) setInterval(tick, 1000);
+    </script>"""
+
+
+@st.fragment(run_every=5)
+def _watch_timer():
+    """Every few seconds: if the countdown has run out, switch to the check-in."""
+    t = backend.timer()
+    if t and t["done"] and not t["paused"]:
+        st.rerun(scope="app")
+
+
+def _end_of_session_checkin(t: dict):
+    studied = t["studied_s"] // 60
+    head = ("Time's up. Nice work." if t["done"] else
+            f"Ending after {studied} min." if studied else "Ending this session.")
+    st.markdown(f'<div class="form-title">{head}</div>'
+                '<p class="quiet">How are you feeling now? This helps me get your energy right next time.</p>',
+                unsafe_allow_html=True)
+    if t["studied_s"] < 5 * 60:
+        st.caption("Sessions under 5 minutes don't count toward what I learn about your choices.")
+    cols = st.columns(len(FEELINGS) + 1)
+    picked = None
+    for col, feeling in zip(cols, FEELINGS):
+        with col:
+            if st.button(feeling, key=f"end_{feeling}", width="stretch", type="primary"):
+                picked = feeling
+    with cols[-1]:
+        skip = st.button("Skip", key="end_skip", width="stretch")
+    if picked or skip:
+        finished = backend.finish_task(feeling=picked)
+        st.session_state.ending_session = False
+        st.session_state.notice = ""
+        label = TaskType(finished).label if finished else "session"
+        st.session_state.study_result = f"{label.capitalize()} done." + (
+            f" Logged that you feel {picked.lower()}." if picked else "")
+        st.rerun()
+    if not t["done"] and st.button("Keep going", type="tertiary"):
+        st.session_state.ending_session = False
+        st.rerun()
+
+
 def page_study():
-    if backend.active_task:
-        active = TaskType(backend.active_task)
-        st.markdown(f"""
-        <div class="panel" style="background:{SIGNAL};border-color:{SIGNAL};padding:48px 44px">
-          <div style="color:rgba(255,255,255,.75)">You're studying</div>
-          <div class="big" style="color:#fff;font-size:clamp(48px,7vw,88px)">{active.label.capitalize()}</div>
-          <p class="why" style="color:#fff;margin-top:14px">One thing at a time. Finish when you're ready.</p>
-        </div>""", unsafe_allow_html=True)
+    t = backend.timer()
+    if t and (t["done"] or st.session_state.ending_session):
+        _end_of_session_checkin(t)
+    elif t:
+        components.html(countdown_html(t), height=272)
         st.write("")
-        if st.button("Finish study session", type="primary"):
-            backend.finish_task()
-            st.session_state.notice = ""
-            st.rerun()
+        c1, c2, c3, _ = st.columns([1, 1, 1, 1.2])
+        with c1:
+            if t["paused"]:
+                if st.button("Resume", type="primary", width="stretch"):
+                    backend.resume_task()
+                    st.rerun()
+            elif st.button("Pause", width="stretch"):
+                backend.pause_task()
+                st.rerun()
+        with c2:
+            if st.button("+5 min", width="stretch"):
+                backend.extend_task(5)
+                st.rerun()
+        with c3:
+            if st.button("End early", width="stretch"):
+                st.session_state.ending_session = True
+                st.rerun()
+        if not t["paused"]:
+            _watch_timer()
     else:
+        if st.session_state.get("study_result"):
+            st.success(st.session_state.study_result)
+            st.session_state.study_result = ""
         st.markdown('<div class="form-title">Ready to focus?</div>', unsafe_allow_html=True)
         st.markdown(f'<p class="quiet">At {pct}% I\'d pick {plan["task_label"]}, but it\'s your call. '
-                    "What you choose teaches the planner what you like.</p>", unsafe_allow_html=True)
+                    "What you finish teaches the planner what you like.</p>", unsafe_allow_html=True)
         pick, _ = st.columns([1, 1])
         with pick:
             selected = st.selectbox(
@@ -1521,10 +1609,10 @@ def page_study():
                 index=TASK_TYPES.index(TaskType(plan["task_type"])),
                 format_func=lambda t: t.label.capitalize() + ("  (suggested)" if t.value == plan["task_type"] else ""),
             )
-            st.select_slider("How long?", options=[15, 25, 30, 45, 60, 90], value=45,
-                             format_func=lambda x: f"{x} min")
+            minutes = st.select_slider("How long?", options=SESSION_LENGTHS, value=25,
+                                       format_func=lambda x: f"{x} min")
         if st.button("Start my session", type="primary"):
-            backend.start_task(selected.value)
+            backend.start_task(selected.value, minutes=minutes)
             st.rerun()
 
 
