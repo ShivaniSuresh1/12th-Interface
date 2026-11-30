@@ -13,7 +13,7 @@ when the student accepts a change.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 
 from domain_model import StudentTaskMapping, TaskType, recommend_task_type
@@ -46,6 +46,10 @@ SOURCE_TEXT = {
 }
 
 DEFAULT_WAKE = time(7, 30)
+
+# Study Mode: a session shorter than this isn't a real choice, so it isn't learned.
+MIN_LEARNED_MINUTES = 5
+DEFAULT_SESSION_MINUTES = 25
 
 
 def now_local() -> datetime:
@@ -84,6 +88,11 @@ class DashboardSession:
     completed: set[str] = field(default_factory=set)
     deferred: list[dict] = field(default_factory=list)  # moved to tomorrow
     active_task: str | None = None  # TaskType value of the running study session
+    active_started: datetime | None = None  # when the running session started
+    active_minutes: int = DEFAULT_SESSION_MINUTES  # planned length (+5 adds to it)
+    active_paused_at: datetime | None = None  # set while paused
+    active_paused_s: float = 0.0  # total seconds spent paused so far
+    active_level: float | None = None  # energy when it started (what we learn against)
     last_feeling: str = ""
     classes: list[Commitment] = field(default_factory=list)  # weekly classes + one-off busy blocks
     todo: list[TodoTask] = field(default_factory=list)  # tasks the week planner arranges
@@ -156,6 +165,11 @@ class DashboardSession:
             "completed": sorted(self.completed),
             "deferred": deferred,
             "active_task": self.active_task,
+            "active_started": self.active_started.isoformat() if self.active_started else None,
+            "active_minutes": self.active_minutes,
+            "active_paused_at": self.active_paused_at.isoformat() if self.active_paused_at else None,
+            "active_paused_s": self.active_paused_s,
+            "active_level": self.active_level,
             "last_feeling": self.last_feeling,
             "next_id": self._next_id,
             "classes": [c.to_dict() for c in self.classes],
@@ -187,6 +201,12 @@ class DashboardSession:
             {"student_id": profile.student_id, "events": data.get("deferred", [])}
         ).events
         session.active_task = data.get("active_task")
+        for key in ("active_started", "active_paused_at"):
+            if data.get(key):
+                setattr(session, key, datetime.fromisoformat(data[key]))
+        session.active_minutes = int(data.get("active_minutes", DEFAULT_SESSION_MINUTES))
+        session.active_paused_s = float(data.get("active_paused_s", 0.0))
+        session.active_level = data.get("active_level")
         session.last_feeling = data.get("last_feeling", "")
         session._next_id = int(data.get("next_id", 0))
         session.classes = [Commitment.from_dict(c) for c in data.get("classes", [])]
@@ -196,6 +216,7 @@ class DashboardSession:
         if not session.chat_log:
             session.chat_log = [{"role": "assistant", "text": chat_words.GREETING}]
         session.events.sort(key=lambda e: e["start"])
+        session._roll_sleep_forward()  # a new day: last night's sleep
         session._sync_commitments()  # a new week: classes repeat
         return session
 
@@ -257,8 +278,15 @@ class DashboardSession:
         return next((e for e in self.events if e.get("session_id") == session_id), None)
 
     def mark_completed(self, session_id: str) -> None:
-        if self._event(session_id) is not None:
-            self.completed.add(session_id)
+        """Finishing a planned session is the strongest signal, so it's learned."""
+        event = self._event(session_id)
+        if event is None or session_id in self.completed:
+            return
+        self.completed.add(session_id)
+        if event.get("task_type"):
+            start = event["start"].astimezone(self.clock().tzinfo)
+            level = self._estimate_on_usual_day(start)
+            self.planner.task_mapping.record_choice(level, TaskType(event["task_type"]))
 
     def schedule_items(self) -> list[dict]:
         """Today's sessions as the dashboard's schedule cards need them."""
@@ -312,6 +340,42 @@ class DashboardSession:
         self.events.sort(key=lambda e: e["start"])
         self.planner.profile.sleep_hours = self.sleep_hours
 
+    def _wake_on(self, d: date, tz) -> datetime:
+        return datetime.combine(d, self.wake_time, tzinfo=tz)
+
+    def _roll_sleep_forward(self) -> None:
+        """Make sure the most recent wake-up has a sleep event.
+
+        A student who comes back on a later day would otherwise still be
+        "awake since" the last sleep we logged, days ago. The added night uses
+        the usual sleep length; a real logged night for that day always wins.
+        """
+        now = self.clock()
+        apply_sleep_survey(self.planner.profile, self.sleep_hours, self.wake_time, now=now)
+
+    def _estimate_on_usual_day(self, at: datetime) -> float:
+        """Energy at `at`, assuming the student woke at the usual time that day.
+
+        Used for curves and planning ahead. Before the wake time (e.g. opening
+        the app at 1 AM) the real schedule's last sleep ended *yesterday*, so a
+        9 AM estimate would count ~25 hours awake. Here we plan with the night
+        that will end at today's wake time instead, on a copy of the profile.
+        """
+        profile = self.planner.profile
+        wake = self._wake_on(at.date(), at.tzinfo)
+        last = profile.schedule.last_sleep_before(at) if profile.schedule else None
+        if at < wake or (last is not None and last["end"].date() == wake.date()):
+            return estimate_energy_at(profile, at).energy_level
+        night = {
+            "kind": "sleep",
+            "start": wake - timedelta(hours=self.sleep_hours),
+            "end": wake,
+            "title": "usual sleep (planning)",
+        }
+        events = list(profile.schedule.events) if profile.schedule else []
+        planning = replace(profile, schedule=StudentSchedule(profile.student_id, events=events + [night]))
+        return estimate_energy_at(planning, at).energy_level
+
     def checkin(self, feeling: str) -> EnergyReport:
         """One-tap check-in ("Tired" / "Fine" / "Energized")."""
         report = self.planner.handle_checkin(FEELINGS[feeling])
@@ -320,6 +384,7 @@ class DashboardSession:
 
     def plan(self) -> dict:
         """Energy now + the recommended task type and its one-sentence 'why'."""
+        self._roll_sleep_forward()
         plan = self.planner.plan_day()
         energy: EnergyReport = plan["energy"]
         task: TaskType = plan["recommended_task_type"]
@@ -332,6 +397,9 @@ class DashboardSession:
             "task_label": task.label,
             "why": plan["why"],
             "cold_start": self.planner.profile.cold_start,
+            # Task learning (domain model), separate from energy learning (cold_start).
+            "learning": self.planner.task_mapping.blend_summary(),
+            "learned_pct": round(self.planner.task_mapping.learned_weight * 100),
         }
 
     def energy_curve(self, hours: range = range(8, 23)) -> list[tuple[str, int]]:
@@ -340,7 +408,7 @@ class DashboardSession:
         points = []
         for hour in hours:
             at = today.replace(hour=hour, minute=0, second=0, microsecond=0)
-            level = estimate_energy_at(self.planner.profile, at).energy_level
+            level = self._estimate_on_usual_day(at)
             points.append((_fmt_time(at), round(level * 100)))
         return points
 
@@ -352,16 +420,71 @@ class DashboardSession:
 
     # -- studying (feeds learning) --------------------------------------------
 
-    def start_task(self, task_type: str) -> None:
-        """Starting a task type is a choice the domain model learns from."""
-        chosen = TaskType(task_type)
-        level = self.plan()["energy_level"]
-        self.planner.task_mapping.record_choice(level, chosen)
-        self.active_task = chosen.value
+    def start_task(self, task_type: str, minutes: int = DEFAULT_SESSION_MINUTES) -> None:
+        """Start a timed session. Nothing is learned yet: that waits for Finish."""
+        self.active_task = TaskType(task_type).value
+        self.active_started = self.clock()
+        self.active_minutes = int(minutes)
+        self.active_paused_at = None
+        self.active_paused_s = 0.0
+        self.active_level = self.plan()["energy_level"]
 
-    def finish_task(self) -> str | None:
-        """End the running session; marks the matching in-progress/next session done."""
-        finished, self.active_task = self.active_task, None
+    def _studied_seconds(self) -> float:
+        if self.active_started is None:
+            return 0.0
+        until = self.active_paused_at or self.clock()
+        return max(0.0, (until - self.active_started).total_seconds() - self.active_paused_s)
+
+    def timer(self) -> dict | None:
+        """State of the running session for the Study Mode countdown."""
+        if not self.active_task or self.active_started is None:
+            return None
+        studied = self._studied_seconds()
+        remaining = self.active_minutes * 60 - studied
+        return {
+            "task_type": self.active_task,
+            "minutes": self.active_minutes,
+            "studied_s": round(studied),
+            "remaining_s": max(0, round(remaining)),
+            "paused": self.active_paused_at is not None,
+            "done": remaining <= 0,
+            # wall-clock end, for a browser-side countdown (only meaningful while running)
+            "ends_at": (self.clock() + timedelta(seconds=max(0.0, remaining))).isoformat(),
+        }
+
+    def pause_task(self) -> None:
+        if self.active_task and self.active_paused_at is None:
+            self.active_paused_at = self.clock()
+
+    def resume_task(self) -> None:
+        if self.active_paused_at is not None:
+            self.active_paused_s += (self.clock() - self.active_paused_at).total_seconds()
+            self.active_paused_at = None
+
+    def extend_task(self, minutes: int = 5) -> None:
+        if self.active_task:
+            self.active_minutes += int(minutes)
+
+    def finish_task(self, feeling: str | None = None) -> str | None:
+        """End the running session.
+
+        Learns the choice only if the student actually studied for a while
+        (quitting after 2 minutes shouldn't teach the planner), marks the
+        matching planned session done, and logs the end-of-session check-in
+        (Q6: check-ins at session boundaries) if one was given.
+        """
+        finished = self.active_task
+        if finished and self.active_started is not None:
+            if self._studied_seconds() >= MIN_LEARNED_MINUTES * 60:
+                level = self.active_level if self.active_level is not None else self.plan()["energy_level"]
+                self.planner.task_mapping.record_choice(level, TaskType(finished))
+        elif finished:  # an old saved session without timer fields
+            self.planner.task_mapping.record_choice(self.plan()["energy_level"], TaskType(finished))
+        self.active_task = None
+        self.active_started = self.active_paused_at = None
+        self.active_paused_s = 0.0
+        self.active_level = None
+        self.active_minutes = DEFAULT_SESSION_MINUTES
         now = self.clock()
         for e in self.events:
             if (
@@ -372,6 +495,8 @@ class DashboardSession:
             ):
                 self.completed.add(e["session_id"])
                 break
+        if feeling:
+            self.checkin(feeling)
         return finished
 
     # -- replanning --------------------------------------------------------------
@@ -511,7 +636,7 @@ class DashboardSession:
         """The user model's estimate at clock time `at`, on a day with the usual sleep."""
         today = self.clock()
         moment = datetime.combine(today.date(), at, tzinfo=today.tzinfo)
-        return estimate_energy_at(self.planner.profile, moment).energy_level
+        return self._estimate_on_usual_day(moment)
 
     def _fit_score(self, level: float, task_type: str) -> float:
         """0..1: domain model's preference at this energy, plus hard-work-at-peak."""

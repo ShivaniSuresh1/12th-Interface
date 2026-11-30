@@ -64,13 +64,85 @@ def test_add_and_complete_a_session(session):
     assert item["task_type"] == TaskType.PROBLEM_SET.label
 
 
-def test_starting_a_task_is_learned(session):
+class _Clock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def tick(self, minutes):
+        self.now += timedelta(minutes=minutes)
+
+
+def _timed_session():
+    clock = _Clock(NOW)
+    with frozen_clock(NOW):
+        return DashboardSession(student_id="t", sleep_hours=7.5, clock=clock), clock
+
+
+def test_finishing_a_task_is_learned():
+    session, clock = _timed_session()
     level = session.plan()["energy_level"]
-    for _ in range(6):
-        session.start_task(TaskType.MEMORIZATION.value)
-    task, why = session.plan()["task_type"], session.plan()["why"]
+    with frozen_clock(NOW):
+        for _ in range(6):
+            session.start_task(TaskType.MEMORIZATION.value, minutes=25)
+            assert session.active_task == TaskType.MEMORIZATION.value
+            clock.tick(25)
+            session.finish_task()
+        task, why = session.plan()["task_type"], session.plan()["why"]
     assert task == TaskType.MEMORIZATION.value, (level, why)
-    assert session.active_task == TaskType.MEMORIZATION.value
+    assert session.active_task is None
+
+
+def test_quitting_early_teaches_nothing():
+    session, clock = _timed_session()
+    with frozen_clock(NOW):
+        before = session.planner.task_mapping.to_dict()
+        session.start_task(TaskType.MEMORIZATION.value, minutes=25)
+        assert session.planner.task_mapping.to_dict() == before  # Start alone isn't a choice
+        clock.tick(2)
+        session.finish_task()
+        assert session.planner.task_mapping.to_dict() == before
+
+
+def test_timer_counts_down_pauses_and_extends():
+    session, clock = _timed_session()
+    with frozen_clock(NOW):
+        session.start_task(TaskType.READING.value, minutes=25)
+        clock.tick(10)
+        assert session.timer()["remaining_s"] == 15 * 60
+        session.pause_task()
+        clock.tick(30)  # paused time doesn't count
+        t = session.timer()
+        assert t["paused"] and t["remaining_s"] == 15 * 60
+        session.resume_task()
+        session.extend_task(5)
+        clock.tick(19)
+        assert session.timer()["remaining_s"] == 60 and not session.timer()["done"]
+        clock.tick(1)
+        assert session.timer()["done"]
+
+
+def test_end_of_session_checkin_is_logged():
+    session, clock = _timed_session()
+    with frozen_clock(NOW):
+        session.start_task(TaskType.READING.value, minutes=25)
+        clock.tick(25)
+        session.finish_task(feeling="Tired")
+    assert session.last_feeling == "Tired"
+    assert len(session.checkin_history()) == 1
+
+
+def test_mark_done_is_learned_once(session):
+    sid = session.add_session("Flashcards", NOW + timedelta(hours=2), 30, TaskType.MEMORIZATION)
+    with frozen_clock(NOW):
+        assert session.plan()["learned_pct"] == 0
+        session.mark_completed(sid)
+        after = session.plan()["learned_pct"]
+        session.mark_completed(sid)  # second click: no double counting
+        assert session.plan()["learned_pct"] == after > 0
+        assert "based on your own choices" in session.plan()["learning"]
 
 
 def test_accepting_a_replan_updates_the_schedule(session):
@@ -160,7 +232,7 @@ def test_save_and_load_round_trip(tmp_path):
     s = _new_student(high=TaskType.READING)
     with frozen_clock(NOW):
         s.checkin("Tired")
-        s.start_task(TaskType.REVIEW.value)
+        s.start_task(TaskType.REVIEW.value, minutes=45)
         s.chat("CSCE 634 MWF 10:20-11:10")
         s.chat("done")
         s.chat("stats homework due Monday 2h")
@@ -184,6 +256,7 @@ def test_save_and_load_round_trip(tmp_path):
     assert [t.title for t in loaded.todo] == ["Stats homework"]
     assert loaded.chat_log == s.chat_log and loaded.chat_stage == "planned"
     assert loaded.active_task == TaskType.REVIEW.value
+    assert loaded.timer() == s.timer() and loaded.timer()["minutes"] == 45
     assert loaded.last_feeling == "Tired"
     assert len(loaded.checkin_history()) == 1
 
@@ -214,3 +287,33 @@ def test_student_ids_from_names():
 def test_unreadable_profile_files_are_skipped(tmp_path):
     (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
     assert ProfileStore(tmp_path).students() == []
+
+
+# -- energy curve late at night (Vyshnavi's review of #22) ------------------------
+
+def _curve_at(now, sleep=7.5):
+    with frozen_clock(now):
+        s = DashboardSession(student_id="t", sleep_hours=sleep, clock=lambda: now, sample_day=False)
+        return dict(s.energy_curve()), s
+
+
+def test_curve_after_midnight_matches_the_afternoon_curve():
+    """Opening the app at 1 AM used to plan today from yesterday's wake-up (~30-46% all day)."""
+    day, _ = _curve_at(NOW)
+    night, s = _curve_at(NOW.replace(hour=1))
+    assert night == day
+    assert night["9:00 AM"] >= 70
+    with frozen_clock(NOW.replace(hour=1)):
+        assert s.insights()["peak_start"] in ("8:00 AM", "9:00 AM", "10:00 AM")
+        assert s.plan()["energy_pct"] < 50  # right now, still up at 1 AM: tired is correct
+
+
+def test_returning_on_a_later_day_starts_from_last_night(tmp_path):
+    with frozen_clock(NOW):
+        s = DashboardSession(student_id="t", sleep_hours=7.5, clock=lambda: NOW, sample_day=False)
+        data = s.to_dict()
+    later = NOW + timedelta(days=3)
+    with frozen_clock(later):
+        back = DashboardSession.from_dict(data, clock=lambda: later)
+        fresh = DashboardSession(student_id="t", sleep_hours=7.5, clock=lambda: later, sample_day=False)
+        assert back.plan()["energy_pct"] == fresh.plan()["energy_pct"]
