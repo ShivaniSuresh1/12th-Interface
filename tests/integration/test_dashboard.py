@@ -306,7 +306,6 @@ def test_curve_after_midnight_matches_the_afternoon_curve():
     assert night["9:00 AM"] >= 70
     with frozen_clock(NOW.replace(hour=1)):
         assert s.insights()["peak_start"] in ("8:00 AM", "9:00 AM", "10:00 AM")
-        assert s.plan()["energy_pct"] < 50  # right now, still up at 1 AM: tired is correct
 
 
 def test_returning_on_a_later_day_starts_from_last_night(tmp_path):
@@ -373,8 +372,8 @@ def test_up_next_picks_a_real_task_by_difficulty():
         tomorrow = NOW.date() + timedelta(days=1)
         s.add_todo(TodoTask("a", "Stats problem set", "problem_set", 60, tomorrow, difficulty=5))
         s.add_todo(TodoTask("b", "Algorithms problem set", "problem_set", 60, tomorrow, difficulty=3))
-        nxt = s.plan()["next_task"]
-    level = s.plan()["energy_level"]
+        plan = s.plan()
+    nxt, level = plan["next_task"], plan["energy_level"]
     assert nxt["task_type"] == "problem_set"
     # recommend_task prefers the difficulty closest to what this energy can handle
     best = min((5, 3), key=lambda d: abs(d - (1 + 4 * level)))

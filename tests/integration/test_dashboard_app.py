@@ -143,10 +143,10 @@ def test_every_page_renders(page):
     assert not at.exception
 
 
-def _add_session_in_an_hour(at, title="Biology reading", task_type="reading"):
+def _add_session_soon(at, title="Biology reading", task_type="reading"):
     from datetime import datetime, timedelta
 
-    start = datetime.now().astimezone() + timedelta(hours=1)
+    start = datetime.now().astimezone() + timedelta(minutes=10)
     at.session_state["backend"].add_session(title, start, 45, TaskType(task_type))
 
 
@@ -159,7 +159,7 @@ def test_replanning_with_nothing_scheduled_says_so():
 
 def test_ask_flow_end_to_end():
     at = _signed_up()
-    _add_session_in_an_hour(at)
+    _add_session_soon(at)
     _go(at, "Replanning")
     at.selectbox[0].set_value("Something else came up").run()
     _click(at, "Suggest a new plan")
@@ -254,7 +254,7 @@ def test_settings_page_saves_preferences():
 
 def test_up_next_names_a_real_task():
     at = _signed_up()
-    _add_session_in_an_hour(at, "Spanish vocab", "memorization")
+    _add_session_soon(at, "Spanish vocab", "memorization")
     at.run()
     assert any("Spanish vocab" in m.value for m in at.markdown)
 
