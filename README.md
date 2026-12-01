@@ -1,7 +1,7 @@
-# The 12th Interface — Sleep/Energy-Aware Study Session Planner
+# The 12th Interface - Sleep/Energy-Aware Study Session Planner
 
 CSCE 634 (Intelligent User Interfaces) group project. An app that plans *when*
-to study *what*, based on a student's real energy patterns and schedule —
+to study *what*, based on a student's real energy patterns and schedule -
 not just a to-do list.
 
 **Team:** Shivani Suresh · Vyshnavi Pamidi · Soumyadip Sarkar · Harshini Kondepudi
@@ -23,11 +23,11 @@ we landed where we did.
 
 ```
 src/
-  user_model/      Shivani   — schedules, deadlines, energy reports; refines
+  user_model/      Shivani   - schedules, deadlines, energy reports; refines
                                energy estimates from completed sessions
-  domain_model/    Vyshnavi  — task taxonomy, difficulty, energy→task mapping
-  negotiation/     Soumyadip — replanning, disruption handling, check-in cadence
-  integration/     Harshini  — wires components together, evaluation harness
+  domain_model/    Vyshnavi  - task taxonomy, difficulty, energy→task mapping
+  negotiation/     Soumyadip - replanning, disruption handling, check-in cadence
+  integration/     Harshini  - wires components together, evaluation harness
 tests/             Unit tests, mirrors src/ layout
 docs/              Design rationale, architecture notes, meeting notes
 ```
@@ -35,21 +35,21 @@ docs/              Design rationale, architecture notes, meeting notes
 Each module owner's responsibilities and interfaces are documented in that
 module's own `README.md` (see `src/*/README.md`).
 
-## Working independently — and still ending up compatible
+## Working independently - and still ending up compatible
 
 Each of the four of us can build our module with a different AI assistant
 (Claude, ChatGPT, Copilot, whatever) and it will still fit together, as
 long as everyone works against the **same frozen interface contract**
 instead of inventing their own shapes:
 
-1. Read [`docs/CONTRACTS.md`](docs/CONTRACTS.md) — it's the single source
+1. Read [`docs/CONTRACTS.md`](docs/CONTRACTS.md) - it's the single source
    of truth for every function signature and data shape that crosses a
    module boundary.
 2. Your own module's `README.md` has a ready-to-paste **"Prompt for your
    AI assistant"** section that already includes the relevant slice of
    that contract plus the guardrails (stay in your folder, don't rename
    things, run the tests before you're done).
-3. `tests/test_contracts.py` checks the contract mechanically in CI —
+3. `tests/test_contracts.py` checks the contract mechanically in CI -
    if your assistant (or anyone else's) drifts from it, the build goes
    red instead of silently breaking integration later.
 
@@ -68,13 +68,13 @@ On Windows (PowerShell), activate with `.venv\Scripts\activate`, and instead
 of the `PYTHONPATH=src python ...` prefix used in the module READMEs, run
 `$env:PYTHONPATH="src"` once per terminal and then `python ...`.
 
-Python 3.11+ assumed. No external services required yet — everything runs
+Python 3.11+ assumed. No external services required yet - everything runs
 locally against the stub in-memory data in each module.
 
 ## Workflow / conventions
 
 - One branch per feature/task, PR into `main`. Please don't push directly to `main`.
-- Keep PRs scoped to one module where possible — the four `src/` packages are
+- Keep PRs scoped to one module where possible - the four `src/` packages are
   intentionally decoupled behind the interfaces described in each module's
   `README.md`, so most work shouldn't need cross-module changes.
 - Run `pytest` and `ruff check .` before opening a PR (see `.github/workflows/ci.yml`
@@ -94,4 +94,4 @@ locally against the stub in-memory data in each module.
 
 ## License
 
-Class project — not currently licensed for reuse outside the team.
+Class project - not currently licensed for reuse outside the team.
