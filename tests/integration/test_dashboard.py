@@ -5,6 +5,7 @@ from datetime import datetime, time, timedelta, timezone
 import pytest
 
 from domain_model import TaskType
+from integration.assistant import TodoTask
 from integration.dashboard import DISRUPTIONS, FEELINGS, DashboardSession, energy_label
 from integration.evaluation.simulate import frozen_clock
 from integration.storage import ProfileStore, student_id_for
@@ -317,3 +318,100 @@ def test_returning_on_a_later_day_starts_from_last_night(tmp_path):
         back = DashboardSession.from_dict(data, clock=lambda: later)
         fresh = DashboardSession(student_id="t", sleep_hours=7.5, clock=lambda: later, sample_day=False)
         assert back.plan()["energy_pct"] == fresh.plan()["energy_pct"]
+
+
+# -- section 3 of Vyshnavi's review: features that were built but unused ---------
+
+def test_missed_session_gets_a_new_time(session):
+    missed = session.missed_sessions()
+    assert [e["title"] for e in missed] == ["Biology reading"]  # 12:00 sample session
+    sid = missed[0]["session_id"]
+    with frozen_clock(NOW):
+        proposal = session.replan_missed(sid)
+        assert proposal.proposed_change["action"] == "defer"
+        assert proposal.proposed_change["session_id"] == sid
+        assert "Biology reading" in proposal.message
+        session.respond(proposal, "accept")
+    moved = session._event(sid)
+    assert moved["start"] > NOW and not session.missed_sessions()
+
+
+def test_replan_targets_the_clicked_session_not_the_latest(session):
+    early = session.add_session("Morning flashcards", NOW - timedelta(hours=5), 30, TaskType.MEMORIZATION)
+    with frozen_clock(NOW):
+        proposal = session.replan_missed(early)
+    assert proposal.proposed_change["session_id"] == early
+
+
+def test_automatic_checkin_fires_once_at_a_boundary(session):
+    start = next(e for e in session.events if e["title"] == "Data structures problem set")["start"]
+    at = {"now": start}
+    session.clock = lambda: at["now"]
+    with frozen_clock(start):
+        due = session.due_checkin()
+        assert due and due["boundary_type"] == "start"
+        assert "How's your energy" in due["message"]
+        assert session.due_checkin() is None  # same boundary: only once
+    at["now"] = start + timedelta(minutes=30)  # mid-session: not a boundary
+    with frozen_clock(at["now"]):
+        assert session.due_checkin() is None
+
+
+def test_checkin_marks_survive_saving(session):
+    start = next(e for e in session.events if e["title"] == "Data structures problem set")["start"]
+    session.clock = lambda: start
+    with frozen_clock(start):
+        assert session.due_checkin()
+        back = DashboardSession.from_dict(session.to_dict(), clock=lambda: start)
+        assert back.due_checkin() is None
+
+
+def test_up_next_picks_a_real_task_by_difficulty():
+    with frozen_clock(NOW):
+        s = DashboardSession(student_id="t", sleep_hours=7.5, clock=lambda: NOW, sample_day=False)
+        assert s.plan()["next_task"] is None  # no list yet
+        tomorrow = NOW.date() + timedelta(days=1)
+        s.add_todo(TodoTask("a", "Stats problem set", "problem_set", 60, tomorrow, difficulty=5))
+        s.add_todo(TodoTask("b", "Algorithms problem set", "problem_set", 60, tomorrow, difficulty=3))
+        nxt = s.plan()["next_task"]
+    level = s.plan()["energy_level"]
+    assert nxt["task_type"] == "problem_set"
+    # recommend_task prefers the difficulty closest to what this energy can handle
+    best = min((5, 3), key=lambda d: abs(d - (1 + 4 * level)))
+    assert nxt["difficulty"] == best and nxt["why"]
+
+
+def test_difficulty_can_be_set_and_is_saved():
+    with frozen_clock(NOW):
+        s = DashboardSession(student_id="t", sleep_hours=7.5, clock=lambda: NOW, sample_day=False)
+        sid = s.add_session("Exam prep", NOW + timedelta(hours=1), 45, TaskType.REVIEW, difficulty=4)
+        s.add_todo(TodoTask("a", "Essay", "reading", 60, NOW.date() + timedelta(days=2)))
+        s.set_task_difficulty("a", 2)
+        back = DashboardSession.from_dict(s.to_dict(), clock=lambda: NOW)
+    assert back._event(sid)["difficulty"] == 4
+    assert back.todo[0].difficulty == 2
+    with pytest.raises(ValueError):
+        s.set_task_difficulty("a", 9)
+
+
+def test_settings_change_wake_sleep_and_preferences(session):
+    with frozen_clock(NOW):
+        session.planner.task_mapping.record_choice(0.2, TaskType.MEMORIZATION)
+        learned = session.planner.task_mapping.choice_counts("low")
+        session.update_settings(wake_time=time(9, 0), typical_sleep_hours=6.0,
+                                task_preferences={"low": "review", "medium": None, "high": "problem_set"})
+    assert session.wake_time == time(9, 0) and session.sleep_hours == 6.0
+    assert session.preferences() == {"low": "review", "medium": None, "high": "problem_set"}
+    assert session.planner.task_mapping.choice_counts("low") == learned  # learning kept
+
+
+def test_compact_starting_picks():
+    with frozen_clock(NOW):
+        s = DashboardSession.onboard("t", "Priya", 7.5, time(7, 30), {"low": "memorization"}, clock=lambda: NOW)
+    assert s.starting_picks() == [("Tired", "Memorization"), ("So-so", "Review"), ("Energized", "Problem sets")]
+
+
+def test_energy_hint_for_a_new_session(session):
+    with frozen_clock(NOW):
+        hint = session.energy_hint(NOW.replace(hour=9))
+    assert hint.startswith("At 09:00 you're usually around") and "best" in hint

@@ -16,11 +16,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 
-from domain_model import StudentTaskMapping, TaskType, recommend_task_type
+from domain_model import StudentTaskMapping, TaskType, recommend_task, recommend_task_type
 from domain_model.mapping import HIGH_ENERGY, LOW_ENERGY
 from domain_model.onboarding import recommendation_summary
-from domain_model.taxonomy import DEFAULT_DIFFICULTY
-from negotiation import ReplanProposal, confirmation_message, resolve_answer
+from domain_model.taxonomy import DEFAULT_DIFFICULTY, Task
+from negotiation import ReplanProposal, confirmation_message, propose_replan, resolve_answer
+from negotiation.checkin import CheckinLog, CheckinWindow, compose_checkin_message, should_check_in
 from user_model import EnergyReport, StudentProfile, StudentSchedule
 from user_model.energy_estimate import estimate_energy_at
 from user_model.survey import apply_sleep_survey
@@ -98,6 +99,7 @@ class DashboardSession:
     todo: list[TodoTask] = field(default_factory=list)  # tasks the week planner arranges
     chat_log: list[dict] = field(default_factory=list)  # {"role": "user"|"assistant", "text"}
     chat_stage: str = "classes"  # classes -> tasks -> planned
+    checkins: CheckinLog = field(default_factory=CheckinLog)  # Q6 daily cap (negotiation)
     _next_id: int = 0
 
     def __post_init__(self) -> None:
@@ -176,6 +178,10 @@ class DashboardSession:
             "todo": [t.to_dict() for t in self.todo],
             "chat_log": self.chat_log[-80:],
             "chat_stage": self.chat_stage,
+            "checkin_marks": [
+                {"boundary_type": w.boundary_type, "timestamp": w.timestamp.isoformat()}
+                for w in self._checkin_windows()
+            ],
         }
 
     @classmethod
@@ -213,6 +219,9 @@ class DashboardSession:
         session.todo = [TodoTask.from_dict(t) for t in data.get("todo", [])]
         session.chat_log = list(data.get("chat_log") or [])
         session.chat_stage = data.get("chat_stage", "classes")
+        for mark in data.get("checkin_marks", []):
+            session.checkins.record(CheckinWindow(
+                session.student_id, mark["boundary_type"], datetime.fromisoformat(mark["timestamp"])))
         if not session.chat_log:
             session.chat_log = [{"role": "assistant", "text": chat_words.GREETING}]
         session.events.sort(key=lambda e: e["start"])
@@ -259,6 +268,7 @@ class DashboardSession:
         minutes: int,
         task_type: TaskType | None = None,
         kind: str = "study",
+        difficulty: int | None = None,
     ) -> str:
         session_id = self._new_id()
         event = {
@@ -270,6 +280,9 @@ class DashboardSession:
         }
         if task_type is not None:
             event["task_type"] = TaskType(task_type).value
+        if difficulty is not None:
+            Task("check", title, task_type or TaskType.REVIEW, difficulty)  # validates 1-5
+            event["difficulty"] = int(difficulty)
         self.events.append(event)
         self.events.sort(key=lambda e: e["start"])
         return session_id
@@ -400,7 +413,106 @@ class DashboardSession:
             # Task learning (domain model), separate from energy learning (cold_start).
             "learning": self.planner.task_mapping.blend_summary(),
             "learned_pct": round(self.planner.task_mapping.learned_weight * 100),
+            "next_task": self.next_task(energy.energy_level),
         }
+
+    # -- a concrete task for "Up next" (domain_model.recommend_task) -------------
+
+    def candidate_tasks(self) -> list[Task]:
+        """Open work the student could do now: their to-do list + today's planned sessions.
+
+        Auto-placed sessions belong to a to-do, so the to-do stands in for them.
+        """
+        now = self.clock()
+        tasks = [
+            Task(t.task_id, t.title, t.task_type, t.difficulty)
+            for t in self.todo
+            if t.due >= now.date()
+        ]
+        for e in self.events:
+            if (
+                e["kind"] == "study" and e.get("task_type") and not e.get("auto")
+                and e["session_id"] not in self.completed
+                and e["end"] > now and e["start"].astimezone(now.tzinfo).date() == now.date()
+            ):
+                tasks.append(Task(e["session_id"], e["title"], e["task_type"], e.get("difficulty")))
+        return tasks
+
+    def next_task(self, level: float) -> dict | None:
+        """The concrete task to suggest (title + type + why), or None with no list yet."""
+        tasks = self.candidate_tasks()
+        if not tasks:
+            return None
+        task, why = recommend_task(self.planner.task_mapping, level, tasks)
+        return {
+            "task_id": task.task_id,
+            "title": task.title,
+            "task_type": task.task_type.value,
+            "task_label": task.task_type.label,
+            "difficulty": task.effective_difficulty(),
+            "why": why,
+        }
+
+    def set_task_difficulty(self, task_id: str, difficulty: int | None) -> None:
+        """Q3: the student's own difficulty for a to-do or a planned session (None = default)."""
+        for t in self.todo:
+            if t.task_id == task_id:
+                Task(t.task_id, t.title, t.task_type).set_difficulty(difficulty)  # validates
+                t.difficulty = difficulty
+                return
+        event = self._event(task_id)
+        if event is not None:
+            if difficulty is None:
+                event.pop("difficulty", None)
+            else:
+                Task(task_id, event["title"], event.get("task_type") or "review", difficulty)
+                event["difficulty"] = int(difficulty)
+
+    def energy_hint(self, at: datetime) -> str:
+        """For "Add a session": the usual energy at that time and what fits."""
+        level = self._estimate_on_usual_day(at.astimezone(self.clock().tzinfo))
+        task, _ = recommend_task_type(self.planner.task_mapping, level)
+        return (f"At {at:%H:%M} you're usually around {round(level * 100)}%, "
+                f"and {task.label} fit{'' if task.label.endswith('s') else 's'} best.")
+
+    # -- settings (after onboarding) ---------------------------------------------
+
+    def preferences(self) -> dict[str, str | None]:
+        """Survey answers per energy bucket ("low"/"medium"/"high"), None = default rule."""
+        out = {}
+        for bucket in ("low", "medium", "high"):
+            task_type, source = self.planner.task_mapping.prior(bucket)
+            out[bucket] = task_type.value if source == "survey" else None
+        return out
+
+    def update_settings(
+        self,
+        wake_time: time | None = None,
+        typical_sleep_hours: float | None = None,
+        task_preferences: dict[str, TaskType | str | None] | None = None,
+    ) -> None:
+        """Change wake time / typical sleep / task preferences after onboarding.
+
+        Preferences go through Vyshnavi's set_survey_answers, so what the
+        planner has already learned from choices is kept.
+        """
+        if wake_time is not None:
+            self.wake_time = wake_time
+        if typical_sleep_hours is not None or wake_time is not None:
+            self.set_sleep(typical_sleep_hours if typical_sleep_hours is not None else self.sleep_hours)
+        if typical_sleep_hours is not None:
+            self.planner.profile.sleep_hours = float(typical_sleep_hours)
+        if task_preferences is not None:
+            self.planner.task_mapping.set_survey_answers(
+                {b: TaskType(t) for b, t in task_preferences.items() if t}
+            )
+
+    def starting_picks(self) -> list[tuple[str, str]]:
+        """Compact onboarding summary: (feeling, task label) per energy level."""
+        return [
+            (feeling, self.planner.task_mapping.prior(bucket)[0].label.capitalize())
+            for feeling, bucket in (("Tired", "low"), ("So-so", "medium"), ("Energized", "high"))
+        ]
 
     def energy_curve(self, hours: range = range(8, 23)) -> list[tuple[str, int]]:
         """The user model's estimate for each hour today, from current sleep + history."""
@@ -497,6 +609,9 @@ class DashboardSession:
                 break
         if feeling:
             self.checkin(feeling)
+            window = CheckinWindow(self.student_id, "end", now)
+            if self.checkins.can_check_in(window):
+                self.checkins.record(window)
         return finished
 
     # -- replanning --------------------------------------------------------------
@@ -504,6 +619,61 @@ class DashboardSession:
     def disrupt(self, choice: str) -> ReplanProposal:
         """Something changed: ask negotiation for a proposal (never applied silently)."""
         return self.planner.handle_disruption(DISRUPTIONS[choice])
+
+    def replan_missed(self, session_id: str) -> ReplanProposal:
+        """"Want me to find a new time?" for one missed session (negotiation missed_session).
+
+        Negotiation reschedules the *latest* past session, so on a copy of the
+        profile every other past study session becomes a fixed block: it still
+        takes up its time, but this one is the session that gets moved.
+        """
+        now = self.clock()
+        events = []
+        for e in self.events:
+            if e["kind"] == "study" and e["start"] <= now and e.get("session_id") != session_id:
+                e = {**e, "kind": "other"}
+            events.append(e)
+        profile = replace(
+            self.planner.profile, schedule=StudentSchedule(self.student_id, events=events)
+        )
+        return propose_replan(profile, trigger="missed_session")
+
+    def missed_sessions(self) -> list[dict]:
+        """Today's study sessions that ended without being done."""
+        now = self.clock()
+        return [
+            e for e in self.events
+            if e["kind"] == "study" and e["end"] <= now and e["session_id"] not in self.completed
+            and e["start"].astimezone(now.tzinfo).date() == now.date()
+        ]
+
+    def has_open_sessions(self) -> bool:
+        """Something today a replan could shift (Replanning's empty state)."""
+        return self._next_open_session() is not None or bool(self.missed_sessions())
+
+    # -- automatic check-ins at session boundaries (Q6, negotiation.checkin) ------
+
+    def _checkin_windows(self) -> list[CheckinWindow]:
+        return [w for ws in self.checkins._by_day.values() for w in ws]
+
+    def due_checkin(self) -> dict | None:
+        """If now is a session start/end/break and today's cap isn't used up, the
+        message to show (fires once per boundary). Any missed session's make-up
+        proposal is batched into the same message, so the student is asked once."""
+        now = self.clock()
+        window = should_check_in(now, self.planner.profile.schedule, self.checkins, self.student_id)
+        if window is None:
+            return None
+        proposal = None
+        missed = self.missed_sessions()
+        if window.boundary_type == "end" and missed:
+            candidate = self.replan_missed(missed[-1]["session_id"])
+            proposal = None if self.is_ask(candidate) else candidate
+        return {
+            "boundary_type": window.boundary_type,
+            "message": compose_checkin_message(window, proposal),
+            "proposal": proposal,
+        }
 
     @staticmethod
     def is_ask(proposal: ReplanProposal) -> bool:

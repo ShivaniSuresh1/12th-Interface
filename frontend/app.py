@@ -43,6 +43,7 @@ from integration.accounts import (
 )
 from integration.dashboard import DISRUPTIONS, FEELINGS, DashboardSession
 from integration.storage import ProfileStore
+from negotiation.replanning import RESPONSE_HINT
 from user_model.survey import MAX_SURVEY_SLEEP_HOURS
 
 st.set_page_config(
@@ -393,13 +394,19 @@ for key, value in {
     "replan_result": "",
     "notice": "",
     "just_onboarded": False,
-    "ending_session": False,  # Study Mode: "End early" pressed, show the check-in
+    "ending_session": False,
+    "auto_checkin": None,  # a session-boundary check-in waiting for an answer (Q6)
+    "missed_proposal": None,  # "find a new time" proposal for a missed session
+    "missed_result": "",  # Study Mode: "End early" pressed, show the check-in
 }.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
 TASK_TYPES = list(TaskType)
 SESSION_LENGTHS = [15, 25, 30, 45, 60, 90]
+DIFFICULTY = {None: "Usual for this kind", 1: "1 · very easy", 2: "2 · easy", 3: "3 · medium",
+              4: "4 · hard", 5: "5 · very hard"}
+PREF_QUESTIONS = {"low": "…you're tired?", "medium": "…your energy is so-so?", "high": "…you're energized?"}
 
 
 def go_to(view: str) -> None:
@@ -737,9 +744,7 @@ def setup():
             with st.form("setup_prefs"):
                 options = [None, *TASK_TYPES]
                 prefs = {}
-                labels = {"low": "…you're tired?", "medium": "…your energy is so-so?",
-                          "high": "…you're energized?"}
-                for bucket, label in labels.items():
+                for bucket, label in PREF_QUESTIONS.items():
                     prefs[bucket] = st.selectbox(
                         label, options, key=f"pref_{bucket}",
                         format_func=lambda t: "No preference" if t is None else t.label.capitalize(),
@@ -765,7 +770,7 @@ def setup():
 # ==========================================================
 
 NAV = [("Home", "home"), ("My Schedule", "schedule"), ("Insights", "insights"),
-       ("Study Mode", "study"), ("Replanning", "replan")]
+       ("Study Mode", "study"), ("Replanning", "replan"), ("Settings", "settings")]
 
 
 def _route(slug: str, title: str):
@@ -1174,6 +1179,67 @@ schedule = backend.schedule_items()
 color = energy_color(pct)
 
 
+def button_text(message: str) -> str:
+    """Negotiation's messages end with a typed-reply hint; here there are buttons."""
+    return message.replace(RESPONSE_HINT, "").strip()
+
+
+def missed_proposal_card(proposal):
+    """The negotiation proposal for a missed session, with accept / keep."""
+    change = proposal.proposed_change
+    when = ""
+    if not backend.is_ask(proposal):
+        start, end = datetime.fromisoformat(change["new_start"]), datetime.fromisoformat(change["new_end"])
+        day = "" if start.date() == datetime.now().astimezone().date() else f"{start:%a} "
+        when = f'<div class="quiet" style="margin-top:6px">New time: <span class="mono">{day}{start:%H:%M}–{end:%H:%M}</span></div>'
+    st.markdown(f'<div class="panel" style="border-left:5px solid {SIGNAL};padding:16px 20px">'
+                f'<div class="why">{button_text(proposal.message)}</div>{when}</div>', unsafe_allow_html=True)
+    if backend.is_ask(proposal):
+        if st.button("OK", key="missed_ok"):
+            st.session_state.missed_proposal = None
+            st.rerun()
+        return
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("Move it", type="primary", width="stretch", key="missed_accept"):
+            st.session_state.missed_result = backend.respond(proposal, "accept")
+            st.session_state.missed_proposal = None
+            st.rerun()
+    with c2:
+        if st.button("Leave it", width="stretch", key="missed_reject"):
+            st.session_state.missed_result = backend.respond(proposal, "reject")
+            st.session_state.missed_proposal = None
+            st.rerun()
+
+
+def auto_checkin_banner():
+    """Q6: at a session start/end/break, ask once (negotiation caps it per day)."""
+    if st.session_state.auto_checkin is None:
+        st.session_state.auto_checkin = backend.due_checkin()
+    due = st.session_state.auto_checkin
+    if due is None:
+        return
+    with st.container(key="autocheckin"):
+        st.markdown(f'<div class="panel" style="border-left:5px solid {SIGNAL};padding:16px 20px">'
+                    f'<div class="why">{button_text(due["message"])}</div></div>', unsafe_allow_html=True)
+        cols = st.columns([1, 1, 1, 1, 1.4])
+        for col, feeling in zip(cols, FEELINGS):
+            with col:
+                if st.button(feeling, key=f"auto_{feeling}", width="stretch", type="primary"):
+                    backend.checkin(feeling)
+                    st.session_state.auto_checkin = None if due["proposal"] is None else {**due, "answered": True}
+                    if due["proposal"] is None:
+                        st.rerun()
+        with cols[3]:
+            if st.button("Not now", key="auto_skip", width="stretch"):
+                st.session_state.auto_checkin = None
+                st.rerun()
+        if due["proposal"] is not None and due.get("answered"):
+            missed_proposal_card(due["proposal"])
+            if st.session_state.missed_result:
+                st.session_state.auto_checkin = None
+
+
 # ==========================================================
 # HOME
 # ==========================================================
@@ -1188,10 +1254,10 @@ def page_home():
     with arc:
         st.markdown(sun_path(now), unsafe_allow_html=True)
     if st.session_state.just_onboarded:
-        st.success("You're set up. Here's where I'll start:\n\n"
-                   + "\n".join(f"- {line}" for line in backend.starting_suggestions())
-                   + "\n\nNext: open **My Schedule** and tell the assistant your classes and what's due. "
-                   "It'll arrange your week around your energy.")
+        picks = " · ".join(f"{feeling} → **{task}**" for feeling, task in backend.starting_picks())
+        st.success(f"You're set up. {picks}\n\n"
+                   "These are starting picks; I'll learn from your choices. "
+                   "Next: open **My Schedule** and tell the assistant your classes and what's due.")
         st.session_state.just_onboarded = False
 
     st.write("")
@@ -1218,11 +1284,21 @@ def page_home():
     left, right = st.columns([1.1, 1], gap="large")
     with left:
         st.markdown('<div class="section">Up next for you</div>', unsafe_allow_html=True)
-        st.markdown(f"""
-        <div class="panel" style="border-left:5px solid {TASK_TINT.get(plan["task_type"], MID)}">
-          <div class="task">{plan["task_label"].capitalize()}</div>
-          <div class="why">I'd go with {plan["task_label"]} {plan["why"]}.</div>
-        </div>""", unsafe_allow_html=True)
+        nxt = plan["next_task"]
+        if nxt:
+            st.markdown(f"""
+            <div class="panel" style="border-left:5px solid {TASK_TINT.get(nxt["task_type"], MID)}">
+              <div class="task">{nxt["title"]}</div>
+              <div class="quiet">{nxt["task_label"].capitalize()} · difficulty {nxt["difficulty"]}/5</div>
+              <div class="why" style="margin-top:8px">I'd start here {nxt["why"]}.</div>
+            </div>""", unsafe_allow_html=True)
+        else:
+            st.markdown(f"""
+            <div class="panel" style="border-left:5px solid {TASK_TINT.get(plan["task_type"], MID)}">
+              <div class="task">{plan["task_label"].capitalize()}</div>
+              <div class="why">I'd go with {plan["task_label"]} {plan["why"]}.</div>
+              <div class="quiet" style="margin-top:8px">Add what's due in My Schedule and I'll name the exact task.</div>
+            </div>""", unsafe_allow_html=True)
         st.caption(plan["learning"])
         st.write("")
         go, length = st.columns([1, 1], vertical_alignment="bottom")
@@ -1232,7 +1308,7 @@ def page_home():
         with go:
             start = st.button("Start this task", type="primary", width="stretch")
         if start:
-            backend.start_task(plan["task_type"], minutes=minutes)
+            backend.start_task(nxt["task_type"] if nxt else plan["task_type"], minutes=minutes)
             st.switch_page(PAGES["study"])
         if st.session_state.notice:
             st.success(st.session_state.notice)
@@ -1342,30 +1418,52 @@ def page_schedule():
             sessions = [b for b in blocks if b["kind"] == "study"]
             for b in sessions:
                 block_row(b)
-                if b["status"] not in ("Completed", "Done") and st.button(
-                    "Mark done", key=f"complete_{b['session_id']}", type="tertiary"
-                ):
-                    backend.mark_completed(b["session_id"])
-                    st.rerun()
+                if b["status"] in ("Completed", "Done"):
+                    continue
+                c1, c2 = st.columns([1, 1.6])
+                with c1:
+                    if st.button("Mark done", key=f"complete_{b['session_id']}", type="tertiary"):
+                        backend.mark_completed(b["session_id"])
+                        st.rerun()
+                if b["status"] == "Missed":
+                    with c2:
+                        if st.button("Find a new time?", key=f"remake_{b['session_id']}", type="tertiary"):
+                            st.session_state.missed_proposal = backend.replan_missed(b["session_id"])
+                            st.session_state.missed_result = ""
+                            st.rerun()
+                    pending = st.session_state.missed_proposal
+                    if pending is not None and pending.proposed_change.get("session_id") == b["session_id"]:
+                        missed_proposal_card(pending)
+            if st.session_state.missed_result:
+                st.success(st.session_state.missed_result)
+                st.session_state.missed_result = ""
             if not sessions:
                 st.caption("No study sessions this day.")
             if picked == today and backend.deferred:
                 st.caption("Moved to tomorrow: " + ", ".join(e["title"] for e in backend.deferred))
             with st.expander("Add a session by hand"):
-                with st.form("add_session_form"):
-                    new_task = st.text_input("What are you studying?", placeholder="e.g. Database assignment")
-                    new_type = st.selectbox("Kind of task", TASK_TYPES, format_func=lambda t: t.label.capitalize())
-                    base = datetime.combine(picked, datetime.min.time()).astimezone()
-                    slots = [base.replace(hour=h, minute=m) for h in range(7, 23) for m in (0, 15, 30, 45)]
-                    new_time = st.selectbox("Start", slots, index=8, format_func=lambda t: t.strftime("%H:%M"))
-                    duration = st.selectbox("Length (minutes)", [15, 25, 30, 45, 60, 90], index=3)
-                    submitted = st.form_submit_button("Add session", type="primary", width="stretch")
-                if submitted:
+                new_task = st.text_input("What are you studying?", placeholder="e.g. Database assignment",
+                                         key="new_task")
+                new_type = st.selectbox("Kind of task", TASK_TYPES, format_func=lambda t: t.label.capitalize(),
+                                        key="new_type")
+                new_diff = st.selectbox("How hard is it?", list(DIFFICULTY), format_func=DIFFICULTY.get,
+                                        key="new_diff")
+                base = datetime.combine(picked, datetime.min.time()).astimezone()
+                slots = [base.replace(hour=h, minute=m) for h in range(7, 23) for m in (0, 15, 30, 45)]
+                new_time = st.selectbox("Start", slots, index=8, format_func=lambda t: t.strftime("%H:%M"),
+                                        key="new_time")
+                st.caption(backend.energy_hint(new_time))
+                duration = st.selectbox("Length (minutes)", SESSION_LENGTHS, index=3, key="new_len")
+                def _add():
                     if new_task.strip():
-                        backend.add_session(new_task.strip(), new_time, duration, new_type)
-                        st.rerun()
+                        backend.add_session(new_task.strip(), new_time, duration, new_type, difficulty=new_diff)
+                        st.session_state.new_task = ""
                     else:
-                        st.warning("Give the session a name first.")
+                        st.session_state.add_warning = True
+
+                st.button("Add session", type="primary", width="stretch", key="add_session", on_click=_add)
+                if st.session_state.pop("add_warning", False):
+                    st.warning("Give the session a name first.")
         st.caption(f"Right now {plan['task_label']} fits best: {plan['why']}.")
 
 
@@ -1444,6 +1542,9 @@ def page_insights():
     left, right = st.columns([1.5, 1], gap="large")
     with left:
         st.markdown('<div class="section">Your week at a glance</div>', unsafe_allow_html=True)
+        if not any(d["fixed"] or d["study"] for d in info["per_day"]):
+            st.info("Add your schedule first. Tell the assistant in **My Schedule** your classes and "
+                    "what's due, and your week shows up here.")
         labels = [f"{d['date']:%a} {d['date'].day}" for d in info["per_day"]]
         week = go.Figure()
         week.add_trace(go.Bar(x=labels, y=[d["fixed"] / 60 for d in info["per_day"]], name="Classes & fixed",
@@ -1458,7 +1559,8 @@ def page_insights():
             font={"family": "Archivo, sans-serif", "color": MUTED}, hoverlabel={"bgcolor": INK},
             yaxis={"title": "hours", "gridcolor": LINE}, legend={"orientation": "h", "y": 1.15},
         )
-        st.plotly_chart(week, width="stretch", config={"displayModeBar": False})
+        if any(d["fixed"] or d["study"] for d in info["per_day"]):
+            st.plotly_chart(week, width="stretch", config={"displayModeBar": False})
     with right:
         st.markdown('<div class="section">Where study time goes</div>', unsafe_allow_html=True)
         mix = {k: v for k, v in info["by_type"].items() if v}
@@ -1624,6 +1726,11 @@ def page_replan():
     st.markdown('<div class="form-title">Something changed?</div>', unsafe_allow_html=True)
     st.markdown('<p class="quiet">Tell me what happened. I\'ll suggest a change, '
                 "and nothing moves until you say so.</p>", unsafe_allow_html=True)
+    if not backend.has_open_sessions():
+        st.info("Add your schedule first. There's no study session today for me to shift.")
+        if st.button("Go to My Schedule", type="primary"):
+            st.switch_page(PAGES["schedule"])
+        return
     pick, _ = st.columns([1, 1])
     with pick:
         trigger = st.selectbox("What happened?", list(DISRUPTIONS))
@@ -1644,7 +1751,7 @@ def page_replan():
         st.write("")
         st.markdown(f"""
         <div class="panel" style="border-left:5px solid {SIGNAL}">
-          <div class="why" style="max-width:64ch">{proposal.message}</div>
+          <div class="why" style="max-width:64ch">{button_text(proposal.message)}</div>
           <div class="quiet" style="margin-top:10px">{detail}</div>
         </div>""", unsafe_allow_html=True)
         st.write("")
@@ -1681,6 +1788,53 @@ def page_replan():
             schedule_row(item)
 
 
+# ==========================================================
+# SETTINGS
+# ==========================================================
+
+def page_settings():
+    st.markdown('<div class="form-title">Settings</div>', unsafe_allow_html=True)
+    st.markdown('<p class="quiet">Change what you told me at sign-up. What I\'ve learned from your '
+                "choices is kept.</p>", unsafe_allow_html=True)
+    left, right = st.columns(2, gap="large")
+    with left, st.form("settings_form"):
+        st.markdown('<div class="section" style="margin-top:0">Sleep</div>', unsafe_allow_html=True)
+        typical = backend.planner.profile.sleep_hours or backend.sleep_hours
+        hours = st.number_input("Hours of sleep on a typical night", min_value=0.0,
+                                max_value=float(MAX_SURVEY_SLEEP_HOURS), value=float(typical), step=0.5)
+        wake = st.time_input("Usual wake-up time", value=backend.wake_time, step=900)
+        st.markdown('<div class="section">What you like to study when…</div>', unsafe_allow_html=True)
+        current = backend.preferences()
+        options = [None, *TASK_TYPES]
+        prefs = {}
+        for bucket, label in PREF_QUESTIONS.items():
+            now_value = TaskType(current[bucket]) if current[bucket] else None
+            prefs[bucket] = st.selectbox(
+                label, options, index=options.index(now_value), key=f"set_pref_{bucket}",
+                format_func=lambda t: "No preference" if t is None else t.label.capitalize(),
+            )
+        saved = st.form_submit_button("Save", type="primary", width="stretch")
+    if saved:
+        backend.update_settings(wake_time=wake, typical_sleep_hours=hours,
+                                task_preferences={b: (t.value if t else None) for b, t in prefs.items()})
+        st.success("Saved. Your energy curve and suggestions are updated.")
+    with right:
+        st.markdown('<div class="section" style="margin-top:0">How hard are your tasks?</div>',
+                    unsafe_allow_html=True)
+        st.markdown('<p class="quiet">I match harder tasks to your higher-energy times.</p>',
+                    unsafe_allow_html=True)
+        if not backend.todo:
+            st.caption("Nothing on your list yet. Add what's due in My Schedule.")
+        for t in sorted(backend.todo, key=lambda t: t.due):
+            pick = st.selectbox(f"{t.title} (due {t.due:%a %-d})", list(DIFFICULTY),
+                                index=list(DIFFICULTY).index(t.difficulty), format_func=DIFFICULTY.get,
+                                key=f"diff_{t.task_id}")
+            if pick != t.difficulty:
+                backend.set_task_difficulty(t.task_id, pick)
+        st.caption(f"Learning so far: {plan['learning']}")
+
+
+auto_checkin_banner()
 current_page.run()
 
 # Save after every interaction, so the next visit picks up here.

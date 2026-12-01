@@ -85,6 +85,7 @@ class TodoTask:
     task_type: str  # TaskType value
     minutes: int
     due: date
+    difficulty: int | None = None  # 1-5, the student's own; None = default for the type (Q3)
 
     def to_dict(self) -> dict:
         return {**asdict(self), "due": self.due.isoformat()}
@@ -92,7 +93,7 @@ class TodoTask:
     @classmethod
     def from_dict(cls, d: dict) -> TodoTask:
         return cls(d["task_id"], d["title"], TaskType(d["task_type"]).value, int(d["minutes"]),
-                   date.fromisoformat(d["due"]))
+                   date.fromisoformat(d["due"]), d.get("difficulty"))
 
 
 @dataclass

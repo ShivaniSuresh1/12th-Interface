@@ -12,6 +12,10 @@ pytest.importorskip("plotly")
 
 from streamlit.testing.v1 import AppTest
 
+from domain_model import TaskType
+
+TASK_TYPES_BY_VALUE = {t.value: t for t in TaskType}
+
 APP = str(Path(__file__).resolve().parents[2] / "frontend" / "app.py")
 PAGES = ["Home", "My Schedule", "Insights", "Study Mode", "Replanning"]
 EMAIL, PASSWORD = "priya@tamu.edu", "correct horse"
@@ -37,7 +41,7 @@ def _click(at, label):
 
 
 SLUGS = {"Home": "home", "My Schedule": "schedule", "Insights": "insights", "Study Mode": "study",
-         "Replanning": "replan"}
+         "Replanning": "replan", "Settings": "settings"}
 
 
 def _go(at, page):
@@ -139,8 +143,23 @@ def test_every_page_renders(page):
     assert not at.exception
 
 
+def _add_session_in_an_hour(at, title="Biology reading", task_type="reading"):
+    from datetime import datetime, timedelta
+
+    start = datetime.now().astimezone() + timedelta(hours=1)
+    at.session_state["backend"].add_session(title, start, 45, TaskType(task_type))
+
+
+def test_replanning_with_nothing_scheduled_says_so():
+    at = _signed_up()
+    _go(at, "Replanning")
+    assert any("Add your schedule first" in i.value for i in at.info)
+    assert "Suggest a new plan" not in [b.label for b in at.button]
+
+
 def test_ask_flow_end_to_end():
     at = _signed_up()
+    _add_session_in_an_hour(at)
     _go(at, "Replanning")
     at.selectbox[0].set_value("Something else came up").run()
     _click(at, "Suggest a new plan")
@@ -222,3 +241,45 @@ def test_checkin_has_no_preselected_feeling():
     radio = at.radio(key="home_feeling")
     assert radio.value is None
     assert next(b for b in at.button if b.label == "Log check-in").disabled
+
+
+def test_settings_page_saves_preferences():
+    at = _signed_up()
+    _go(at, "Settings")
+    at.selectbox(key="set_pref_low").set_value(TASK_TYPES_BY_VALUE["memorization"]).run()
+    _click(at, "Save")
+    assert at.session_state["backend"].preferences()["low"] == "memorization"
+    assert any("Saved" in x.value for x in at.success)
+
+
+def test_up_next_names_a_real_task():
+    at = _signed_up()
+    _add_session_in_an_hour(at, "Spanish vocab", "memorization")
+    at.run()
+    assert any("Spanish vocab" in m.value for m in at.markdown)
+
+
+def test_welcome_box_is_compact():
+    at = _signed_up()
+    text = " ".join(s.value for s in at.success)
+    assert "Tired →" in text and text.count("until I learn") == 0
+
+
+def test_insights_week_chart_empty_state():
+    at = _signed_up()
+    _go(at, "Insights")
+    assert any("Add your schedule first" in i.value for i in at.info)
+
+
+def test_automatic_checkin_at_a_session_start_asks_once():
+    from datetime import datetime
+
+    at = _signed_up()
+    backend = at.session_state["backend"]
+    backend.add_session("Exam review", datetime.now().astimezone(), 30, TaskType.REVIEW)
+    at.session_state["auto_checkin"] = None
+    at.run()
+    assert any("How's your energy" in m.value for m in at.markdown)
+    at.button(key="auto_Fine").click().run()
+    assert backend.last_feeling == "Fine"
+    assert not any("How's your energy" in m.value for m in at.markdown)  # not asked again
